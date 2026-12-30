@@ -1,152 +1,104 @@
-# Домашнее задание к занятию «Расширенные возможности SQL» — Сомова Виктория
+# Система мониторинга Zabbix. Часть 2 — Сомова Виктория
 
-Запросы рассчитаны на MySQL 8.0 и учебную [базу Sakila](https://dev.mysql.com/doc/sakila/en/sakila-installation.html). Перед выполнением выберите базу командой `USE sakila;`.
+**Практическая работа по репликации MySQL.** На двух экземплярах MySQL Community Server 8.4.13.1 проверены схемы A → B и A ⇄ B. Оба экземпляра запущены на одном компьютере с отдельными каталогами данных. На скриншотах рядом показаны фрагменты конфигурации и фактический вывод клиента `mysql` для каждого узла.
 
-## Задание 1. Магазины, за которыми закреплено более 300 покупателей
+## Задание 1. Чем различаются master-slave и master-master
 
-Сначала считаю покупателей по `customer.store_id`, затем присоединяю сотрудников и город по адресу магазина. Так каждый сотрудник магазина получает в результате одну строку с верным числом покупателей.
-
-```sql
-WITH customer_counts AS (
-    SELECT store_id, COUNT(*) AS customer_count
-    FROM customer
-    GROUP BY store_id
-    HAVING COUNT(*) > 300
-)
-SELECT s.store_id, st.last_name, st.first_name, c.city, cc.customer_count
-FROM customer_counts AS cc
-JOIN store AS s ON s.store_id = cc.store_id
-JOIN staff AS st ON st.store_id = s.store_id
-JOIN address AS a ON a.address_id = s.address_id
-JOIN city AS c ON c.city_id = a.city_id
-ORDER BY s.store_id, st.staff_id;
-```
-
-| Магазин | Фамилия | Имя | Город | Покупателей |
-| --- | --- | --- | --- | --- |
-| 1 | Hillyer | Mike | Lethbridge | 326 |
-
-## Задание 2. Фильмы продолжительнее среднего
-
-```sql
-SELECT COUNT(*) AS longer_film_count
-FROM film
-WHERE length > (SELECT AVG(length) FROM film);
-```
-
-**Результат:** 489 фильмов.
-
-## Задание 3. Месяц с наибольшей суммой платежей и число аренд
-
-Выручку считаю по дате платежа, аренды — по дате выдачи. Год входит в ключ группировки. Если несколько месяцев делят первое место, запрос вернёт каждый из них.
-
-```sql
-WITH monthly_payments AS (
-    SELECT DATE_FORMAT(payment_date, '%Y-%m') AS month_key,
-           SUM(amount) AS revenue
-    FROM payment
-    GROUP BY month_key
-),
-monthly_rentals AS (
-    SELECT DATE_FORMAT(rental_date, '%Y-%m') AS month_key,
-           COUNT(*) AS rental_count
-    FROM rental
-    GROUP BY month_key
-)
-SELECT p.month_key, p.revenue, COALESCE(r.rental_count, 0) AS rental_count
-FROM monthly_payments AS p
-LEFT JOIN monthly_rentals AS r ON r.month_key = p.month_key
-WHERE p.revenue = (SELECT MAX(revenue) FROM monthly_payments)
-ORDER BY p.month_key;
-```
-
-| Месяц | Сумма платежей | Аренд |
+| | Master-slave (A → B) | Master-master (A ⇄ B) |
 | --- | --- | --- |
-| 2005-07 | 28368.91 | 6709 |
+| Куда пишет приложение | На A. Реплику B можно использовать для чтения. | На любой из двух узлов. Каждый передаёт свои изменения соседу. |
+| Как движутся данные | B получает события из двоичного журнала A и применяет их у себя. | Работают два канала. A получает события B, а B получает события A. GTID позволяет пропустить уже выполненную транзакцию, когда она вернётся к своему источнику. |
+| Что увидит читатель | При асинхронной передаче свежая запись может уже быть на A, но ещё не появиться на B. | Та же задержка возможна в обе стороны. Если приложения одновременно изменят одну строку на разных узлах, данные могут разойтись. |
+| Что происходит при отказе узла | Для записи через B нужно проверить, какие транзакции он успел получить, изолировать прежний источник и переключить приложение. | Оставшийся узел может принимать запись. Перед возвратом второго узла нужно проверить расхождения и состояние обоих каналов. |
 
-## Задание 4*. Продажи и премия каждого продавца
+## Задание 2. Односторонняя репликация A → B
 
-За одну продажу считаю одну запись в `payment`. Благодаря `LEFT JOIN` сотрудник без платежей тоже попадёт в результат с нулём продаж. При ровно 8000 продаж премия не начисляется.
+У A адрес `127.0.0.1:43161` и `server_id=101`, у B — `127.0.0.1:43162` и `server_id=102`. Оба сервера стартовали с пустыми базами. На обоих включены двоичный журнал, GTID и запись полученных по репликации транзакций в локальный журнал. На B заданы `read_only=ON` и `super_read_only=ON`: клиентская запись запрещена, а поток репликации может применять изменения.
 
-```sql
-SELECT st.staff_id, st.last_name, st.first_name,
-       COUNT(p.payment_id) AS sales_count,
-       CASE WHEN COUNT(p.payment_id) > 8000 THEN 'Да' ELSE 'Нет' END AS `Премия`
-FROM staff AS st
-LEFT JOIN payment AS p ON p.staff_id = st.staff_id
-GROUP BY st.staff_id, st.last_name, st.first_name
-ORDER BY st.staff_id;
-```
+![Конфигурация A и B и значения настроек на работающих серверах](01-source-replica-config.png)
 
-| ID продавца | Фамилия | Имя | Продаж | Премия |
-| --- | --- | --- | --- | --- |
-| 1 | Hillyer | Mike | 8054 | Да |
-| 2 | Stephens | Jon | 7990 | Нет |
-
-## Задание 5*. Фильмы, которые ни разу не брали в аренду
-
-Для каждого фильма проверяю все его экземпляры. Если хотя бы один выдавался, `NOT EXISTS` исключает фильм. В выборку также входят фильмы, у которых нет экземпляров в `inventory`.
+На каждом узле до включения защиты записи создана локальная учётная запись для чтения журнала. У каждого узла свой пароль. В примерах пароли заменены заполнителями.
 
 ```sql
-SELECT f.film_id, f.title
-FROM film AS f
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM inventory AS i
-    JOIN rental AS r ON r.inventory_id = i.inventory_id
-    WHERE i.film_id = f.film_id
-)
-ORDER BY f.title, f.film_id;
+-- В административном сеансе на каждом узле
+SET SESSION sql_log_bin = 0;
+CREATE USER 'repl'@'127.0.0.1' IDENTIFIED BY '<пароль этого узла>' REQUIRE SSL;
+GRANT REPLICATION SLAVE ON *.* TO 'repl'@'127.0.0.1';
+SET SESSION sql_log_bin = 1;
 ```
 
-**Результат:** 42 фильма.
+На B указываем A как источник. Параметр `SOURCE_AUTO_POSITION=1` включает выбор начальной позиции по GTID.
 
-<details>
-<summary>Полный список фильмов</summary>
+```sql
+-- B
+CHANGE REPLICATION SOURCE TO
+    SOURCE_HOST = '127.0.0.1', SOURCE_PORT = 43161,
+    SOURCE_USER = 'repl', SOURCE_PASSWORD = '<пароль на A>',
+    SOURCE_SSL = 1, SOURCE_AUTO_POSITION = 1;
+START REPLICA;
+SHOW REPLICA STATUS\G
+```
 
-| ID фильма | Название |
-| --- | --- |
-| 14 | ALICE FANTASIA |
-| 33 | APOLLO TEEN |
-| 36 | ARGONAUTS TOWN |
-| 38 | ARK RIDGEMONT |
-| 41 | ARSENIC INDEPENDENCE |
-| 87 | BOONDOCK BALLROOM |
-| 108 | BUTCH PANTHER |
-| 128 | CATCH AMISTAD |
-| 144 | CHINATOWN GLADIATOR |
-| 148 | CHOCOLATE DUCK |
-| 171 | COMMANDMENTS EXPRESS |
-| 192 | CROSSING DIVORCE |
-| 195 | CROWDS TELEMARK |
-| 198 | CRYSTAL BREAKING |
-| 217 | DAZED PUNK |
-| 221 | DELIVERANCE MULHOLLAND |
-| 318 | FIREHOUSE VIETNAM |
-| 325 | FLOATS GARDEN |
-| 332 | FRANKENSTEIN STRANGER |
-| 359 | GLADIATOR WESTWARD |
-| 386 | GUMP DATE |
-| 404 | HATE HANDICAP |
-| 419 | HOCUS FRIDA |
-| 495 | KENTUCKIAN GIANT |
-| 497 | KILL BROTHERHOOD |
-| 607 | MUPPET MILE |
-| 642 | ORDER BETRAYED |
-| 669 | PEARL DESTINY |
-| 671 | PERDITION FARGO |
-| 701 | PSYCHO SHRUNK |
-| 712 | RAIDERS ANTITRUST |
-| 713 | RAINBOW SHOCK |
-| 742 | ROOF CHAMPION |
-| 801 | SISTER FREDDY |
-| 802 | SKY MIRACLE |
-| 860 | SUICIDES SILENCE |
-| 874 | TADPOLE PARK |
-| 909 | TREASURE COMMAND |
-| 943 | VILLAIN DESPERATE |
-| 950 | VOLUME HOUSE |
-| 954 | WAKE JAWS |
-| 955 | WALLS ARTIST |
+### Проверка
 
-</details>
+```sql
+-- A
+CREATE DATABASE lab;
+CREATE TABLE lab.events (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    origin CHAR(1) NOT NULL,
+    stage VARCHAR(24) NOT NULL
+) ENGINE=InnoDB;
+INSERT INTO lab.events (origin, stage) VALUES ('A', 'source-replica');
+SELECT @@GLOBAL.gtid_executed;
+
+-- B: подставляем набор GTID, полученный с A после INSERT.
+SELECT WAIT_FOR_EXECUTED_GTID_SET('<GTID с A>', 15);
+SELECT id, origin, stage FROM lab.events ORDER BY id;
+```
+
+Ожидание вернуло `0`: B применил транзакцию до истечения тайм-аута. На обоих узлах появилась строка `1 | A | source-replica`. На B оба потока работают (`Replica_IO_Running=Yes`, `Replica_SQL_Running=Yes`), источник имеет ID 101. Попытка такого же клиентского `INSERT` непосредственно на B завершилась ошибкой **1290** из-за `super_read_only`. На A входящий канал отсутствует.
+
+![Проверка передачи первой строки, состояния канала и запрета записи на B](02-source-replica-check.png)
+
+## Задание 3*. Двусторонняя репликация A ⇄ B
+
+К работающему каналу A → B добавлен обратный канал B → A. Для новых автоматически создаваемых ключей A использует нечётные числа, B — чётные. Это устраняет пересечение автоматически выданных ID в данном стенде. Одновременное изменение одной строки или нарушение другого уникального ограничения всё ещё требует разрешения конфликта приложением.
+
+```sql
+-- B: разрешаем запись и задаём чётные ID.
+SET PERSIST super_read_only = OFF;
+SET PERSIST read_only = OFF;
+SET PERSIST auto_increment_increment = 2;
+SET PERSIST auto_increment_offset = 2;
+
+-- A: задаём нечётные ID и подключаем B как источник.
+SET PERSIST auto_increment_increment = 2;
+SET PERSIST auto_increment_offset = 1;
+CHANGE REPLICATION SOURCE TO
+    SOURCE_HOST = '127.0.0.1', SOURCE_PORT = 43162,
+    SOURCE_USER = 'repl', SOURCE_PASSWORD = '<пароль на B>',
+    SOURCE_SSL = 1, SOURCE_AUTO_POSITION = 1;
+START REPLICA;
+```
+
+В новых соединениях проверены значения шага и смещения. На A команда `SHOW REPLICA STATUS` показывает источник 102, на B — источник 101. На каждом узле оба потока имеют состояние `Yes`, коды последних ошибок равны нулю.
+
+![Режим записи, параметры AUTO_INCREMENT и состояние обоих каналов](03-dual-primary-config.png)
+
+### Проверка записи с обоих узлов
+
+```sql
+-- Новое соединение с A
+INSERT INTO lab.events (origin, stage) VALUES ('A', 'dual-primary');
+-- После применения этой транзакции на B, в новом соединении с B
+INSERT INTO lab.events (origin, stage) VALUES ('B', 'dual-primary');
+-- После применения транзакции B на A, выполнить на каждом узле
+SELECT id, origin, stage FROM lab.events ORDER BY id;
+```
+
+После каждой вставки на принимающем узле выполнено ожидание GTID источника. Оба ожидания вернули `0`. Запись с A получила ID **3** и появилась на B. Запись с B получила ID **4** и появилась на A. Итоговые выборки на узлах совпали по всем трём столбцам.
+
+![Итоговые таблицы на A и B после проверки в обоих направлениях](04-dual-primary-check.png)
+
+Документация MySQL — [настройка репликации с GTID](https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-howto.html) и [поля SHOW REPLICA STATUS](https://dev.mysql.com/doc/refman/8.4/en/show-replica-status.html).
